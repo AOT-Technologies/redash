@@ -1,6 +1,6 @@
 # Change Log
 
-## formsflow-analytics v8.4.0-alpha - <Unreleased>
+## formsflow-analytics v8.4.0 - 26-11-2026
 
 From this release, the formsflow fork of Redash uses formsflow.ai version numbers, so the version moves from 24.04.0 to 8.4.0. This release is based on upstream Redash v26.9.0. The releases after this one in the file are upstream Redash releases.
 
@@ -18,10 +18,12 @@ From this release, the formsflow fork of Redash uses formsflow.ai version number
 - SAML: the user's name is also read from `givenName`/`sn` and from the X.500 OIDs that Keycloak's mappers send (`urn:oid:2.5.4.42`, `urn:oid:2.5.4.4`). If the response has no name attributes, the email is used as the name.
 - `VERSION` file, used to tag Docker images.
 - `.gitattributes` rules that keep LF line endings in `bin/`, `.ci/`, `manage.py`, `*.sh` and the `Dockerfile`, so images built from Windows checkouts start.
+- `SQLPARSE_MAX_GROUPING_TOKENS` (default 10000) and `SQLPARSE_MAX_GROUPING_DEPTH` (default 100) settings: the sqlparse grouping limits. Raise them to keep the automatic limit and query formatting on very large queries, or set one to `0` to remove that limit. Higher limits let one large query use a worker for longer.
 - Docker images for `linux/arm64`. Both architectures are built on native GitHub runners and published as one multi-arch image, signed with cosign. CI also builds both architectures for every pull request.
+- The image is also published as `formsflow/redash-ee`. It has the same digest as `formsflow/redash`, and both are signed.
 
 ### Changed
-- Version is `8.4.0-alpha` (`VERSION`, `package.json`, `pyproject.toml`, `redash.__version__`).
+- Version is `8.4.0` (`VERSION`, `package.json`, `pyproject.toml`, `redash.__version__`).
 - `REDASH_VERSION_CHECK` defaults to `false`, because the check compares against upstream Redash releases.
 - Python 3.13 with uv, and Node.js 24 with pnpm, as in upstream Redash. Poetry, Yarn and their lock files are removed.
 - The `debug` command's remote debugger uses debugpy instead of ptvsd. It still listens on port 5678, and the server now waits for a debugger to attach before it starts.
@@ -38,7 +40,7 @@ From this release, the formsflow fork of Redash uses formsflow.ai version number
 ### Fixed
 - Fix: SAML login failed with a server error when the identity provider didn't send `FirstName` and `LastName` attributes.
 - Fix: `GET /api/dashboards/public/<token>` returned a server error instead of 404 for an invalid or expired dynamic key.
-- Fix: in upstream v26.9.0, `GET /api/queries` returned a server error for API-key users, including dynamic dashboard keys, because the favorites lookup used the key as a user ID.
+- Fix: `GET /api/queries` and `GET /api/dashboards` returned a server error for API-key users, including dynamic dashboard keys, because the favorites lookup used the key as a user ID.
 - Fix: in upstream v26.9.0, the `9e8c841d1a30` migration failed when a data source type had no registered query runner, for example Qubole. Those queries now get the default hash.
 - Fix: the 12-column layout migration failed on widgets without a position (from upstream master).
 
