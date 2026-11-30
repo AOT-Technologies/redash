@@ -1,27 +1,27 @@
-from __future__ import absolute_import
 import logging
 import os
 import sys
 
 import redis
-from flask_mail import Mail
 from flask_limiter import Limiter
-from flask_limiter.util import get_ipaddr
+from flask_limiter.util import get_remote_address
+from flask_mail import Mail
 from flask_migrate import Migrate
 from statsd import StatsClient
 
-from . import settings
-from .app import create_app  # noqa
-from .query_runner import import_query_runners
-from .destinations import import_destinations
+from redash import settings
+from redash.app import create_app  # noqa
+from redash.destinations import import_destinations
+from redash.query_runner import import_query_runners
 
-__version__ = "11.0.0-dev"
+__version__ = "8.4.0"
 
 
 if os.environ.get("REMOTE_DEBUG"):
-    import ptvsd
+    import debugpy
 
-    ptvsd.enable_attach(address=("0.0.0.0", 5678))
+    debugpy.listen(("0.0.0.0", 5678))
+    debugpy.wait_for_client()
 
 
 def setup_logging():
@@ -42,16 +42,28 @@ def setup_logging():
             logging.getLogger(name).setLevel("ERROR")
 
 
+def configure_sqlparse():
+    """Apply Redash's sqlparse grouping limits.
+
+    sqlparse caps how much work grouping will do on a single statement and
+    raises SQLParseError past the cap. Operators who need the cap raised (or
+    removed, with 0) can do so without patching sqlparse itself.
+    """
+    from sqlparse.engine import grouping
+
+    grouping.MAX_GROUPING_TOKENS = settings.SQLPARSE_MAX_GROUPING_TOKENS or None
+    grouping.MAX_GROUPING_DEPTH = settings.SQLPARSE_MAX_GROUPING_DEPTH or None
+
+
 setup_logging()
+configure_sqlparse()
 
 redis_connection = redis.from_url(settings.REDIS_URL)
 rq_redis_connection = redis.from_url(settings.RQ_REDIS_URL)
 mail = Mail()
 migrate = Migrate(compare_type=True)
-statsd_client = StatsClient(
-    host=settings.STATSD_HOST, port=settings.STATSD_PORT, prefix=settings.STATSD_PREFIX
-)
-limiter = Limiter(key_func=get_ipaddr, storage_uri=settings.LIMITER_STORAGE)
+statsd_client = StatsClient(host=settings.STATSD_HOST, port=settings.STATSD_PORT, prefix=settings.STATSD_PREFIX)
+limiter = Limiter(key_func=get_remote_address, storage_uri=settings.LIMITER_STORAGE)
 
 import_query_runners(settings.QUERY_RUNNERS)
 import_destinations(settings.DESTINATIONS)

@@ -1,27 +1,35 @@
 from flask import request, url_for
-from funcy import project, partial
-
 from flask_restful import abort
-from redash import models
+from funcy import partial, project
+from sqlalchemy.orm.exc import StaleDataError
+
+from redash import models, settings
+from redash.authentication import get_user_from_dashboard_token
 from redash.handlers.base import (
     BaseResource,
+    filter_by_tags,
+    get_object,
     get_object_or_404,
     paginate,
-    filter_by_tags,
-    order_results as _order_results,
 )
+from redash.handlers.base import order_results as _order_results
 from redash.permissions import (
     can_modify,
+    require_access,
     require_admin_or_owner,
     require_object_modify_permission,
     require_permission,
+    view_only,
 )
 from redash.security import csp_allows_embeding
 from redash.serializers import (
     DashboardSerializer,
     public_dashboard,
 )
-from sqlalchemy.orm.exc import StaleDataError
+from redash.utils.dynamic_key import generate_token
+from redash.worker import get_job_logger
+
+logger = get_job_logger(__name__)
 
 
 # Ordering map for relationships
@@ -30,11 +38,11 @@ order_map = {
     "-name": "-lowercase_name",
     "created_at": "created_at",
     "-created_at": "-created_at",
+    "starred_at": "favorites-created_at",
+    "-starred_at": "-favorites-created_at",
 }
 
-order_results = partial(
-    _order_results, default_order="-created_at", allowed_orders=order_map
-)
+order_results = partial(_order_results, default_order="-created_at", allowed_orders=order_map)
 
 
 class DashboardListResource(BaseResource):
@@ -52,7 +60,9 @@ class DashboardListResource(BaseResource):
         objects.
         """
         search_term = request.args.get("q")
-
+        logger.debug(
+            f"self.current_org, self.current_user.group_ids, self.current_user.id ---> {self.current_org}, {self.current_user.group_ids}, {self.current_user.id}, {search_term}"
+        )
         if search_term:
             results = models.Dashboard.search(
                 self.current_org,
@@ -61,9 +71,7 @@ class DashboardListResource(BaseResource):
                 search_term,
             )
         else:
-            results = models.Dashboard.all(
-                self.current_org, self.current_user.group_ids, self.current_user.id
-            )
+            results = models.Dashboard.all(self.current_org, self.current_user.group_ids, self.current_user.id)
 
         results = filter_by_tags(results, models.Dashboard.tags)
 
@@ -83,9 +91,7 @@ class DashboardListResource(BaseResource):
         )
 
         if search_term:
-            self.record_event(
-                {"action": "search", "object_type": "dashboard", "term": search_term}
-            )
+            self.record_event({"action": "search", "object_type": "dashboard", "term": search_term})
         else:
             self.record_event({"action": "list", "object_type": "dashboard"})
 
@@ -106,7 +112,7 @@ class DashboardListResource(BaseResource):
             org=self.current_org,
             user=self.current_user,
             is_draft=True,
-            layout="[]",
+            layout=[],
         )
         models.db.session.add(dashboard)
         models.db.session.commit()
@@ -142,12 +148,7 @@ class MyDashboardsResource(BaseResource):
 
         page = request.args.get("page", 1, type=int)
         page_size = request.args.get("page_size", 25, type=int)
-        return paginate(
-            ordered_results,
-            page,
-            page_size,
-            DashboardSerializer
-        )
+        return paginate(ordered_results, page, page_size, DashboardSerializer)
 
 
 class DashboardResource(BaseResource):
@@ -191,27 +192,39 @@ class DashboardResource(BaseResource):
             fn = models.Dashboard.get_by_slug_and_org
         else:
             fn = models.Dashboard.get_by_id_and_org
-
+        return_dynamic_key = request.args.get("return_dynamic_key", "false").lower() == "true"
         dashboard = get_object_or_404(fn, dashboard_id, self.current_org)
-        response = DashboardSerializer(
-            dashboard, with_widgets=True, user=self.current_user
-        ).serialize()
+        response = DashboardSerializer(dashboard, with_widgets=True, user=self.current_user).serialize()
 
         api_key = models.ApiKey.get_by_object(dashboard)
+        # If the dashboard has api_key then use the default settings; else create a new token with salt.
+        refresh_param = f"refresh={settings.DASHBOARD_REFRESH_PERIOD}"
         if api_key:
-            response["public_url"] = url_for(
+            dashboard_url = url_for(
                 "redash.public_dashboard",
                 token=api_key.api_key,
                 org_slug=self.current_org.slug,
                 _external=True,
             )
+            dashboard_url += f"&{refresh_param}" if "?" in dashboard_url else f"?{refresh_param}"
+            response["public_url"] = dashboard_url
             response["api_key"] = api_key.api_key
+        elif not dashboard.is_draft and return_dynamic_key:
+            # Create a dynamic secret key
+            dynamic_key = generate_token(dashboard.id, self.current_user.id)
+            dashboard_url = url_for(
+                "redash.public_dashboard",
+                token=dynamic_key,
+                org_slug=self.current_org.slug,
+                _external=True,
+            )
+            dashboard_url += f"&{refresh_param}" if "?" in dashboard_url else f"?{refresh_param}"
+            response["public_url"] = dashboard_url
+            response["api_key"] = dynamic_key
 
         response["can_edit"] = can_modify(dashboard, self.current_user)
 
-        self.record_event(
-            {"action": "view", "object_id": dashboard.id, "object_type": "dashboard"}
-        )
+        self.record_event({"action": "view", "object_id": dashboard.id, "object_type": "dashboard"})
 
         return response
 
@@ -262,13 +275,9 @@ class DashboardResource(BaseResource):
         except StaleDataError:
             abort(409)
 
-        result = DashboardSerializer(
-            dashboard, with_widgets=True, user=self.current_user
-        ).serialize()
+        result = DashboardSerializer(dashboard, with_widgets=True, user=self.current_user).serialize()
 
-        self.record_event(
-            {"action": "edit", "object_id": dashboard.id, "object_type": "dashboard"}
-        )
+        self.record_event({"action": "edit", "object_id": dashboard.id, "object_type": "dashboard"})
 
         return result
 
@@ -282,17 +291,14 @@ class DashboardResource(BaseResource):
         Responds with the archived :ref:`dashboard <dashboard-response-label>`.
         """
         dashboard = models.Dashboard.get_by_id_and_org(dashboard_id, self.current_org)
+        require_object_modify_permission(dashboard, self.current_user)
         dashboard.is_archived = True
         dashboard.record_changes(changed_by=self.current_user)
         models.db.session.add(dashboard)
-        d = DashboardSerializer(
-            dashboard, with_widgets=True, user=self.current_user
-        ).serialize()
+        d = DashboardSerializer(dashboard, with_widgets=True, user=self.current_user).serialize()
         models.db.session.commit()
 
-        self.record_event(
-            {"action": "archive", "object_id": dashboard.id, "object_type": "dashboard"}
-        )
+        self.record_event({"action": "archive", "object_id": dashboard.id, "object_type": "dashboard"})
 
         return d
 
@@ -310,11 +316,20 @@ class PublicDashboardResource(BaseResource):
         if self.current_org.get_setting("disable_public_urls"):
             abort(400, message="Public URLs are disabled.")
 
+        dashboard = None
         if not isinstance(self.current_user, models.ApiUser):
-            api_key = get_object_or_404(models.ApiKey.get_by_api_key, token)
-            dashboard = api_key.object
+            api_key = get_object(models.ApiKey.get_by_api_key, token)
+            if api_key:
+                dashboard = api_key.object
+            else:
+                token_user = get_user_from_dashboard_token(token, self.current_org)
+                if token_user:
+                    dashboard = token_user.object
         else:
             dashboard = self.current_user.object
+
+        if not dashboard:
+            abort(404)
 
         return public_dashboard(dashboard)
 
@@ -396,9 +411,7 @@ class DashboardFavoriteListResource(BaseResource):
                 self.current_user.id,
                 search_term,
             )
-            favorites = models.Dashboard.favorites(
-                self.current_user, base_query=base_query
-            )
+            favorites = models.Dashboard.favorites(self.current_user, base_query=base_query)
         else:
             favorites = models.Dashboard.favorites(self.current_user)
 
@@ -427,3 +440,20 @@ class DashboardFavoriteListResource(BaseResource):
         )
 
         return response
+
+
+class DashboardForkResource(BaseResource):
+    @require_permission("edit_dashboard")
+    def post(self, dashboard_id):
+        dashboard = models.Dashboard.get_by_id_and_org(dashboard_id, self.current_org)
+
+        for widget in dashboard.widgets:
+            if widget.visualization is not None:
+                require_access(widget.visualization.query_rel, self.current_user, view_only)
+
+        fork_dashboard = dashboard.fork(self.current_user)
+        models.db.session.commit()
+
+        self.record_event({"action": "fork", "object_id": dashboard_id, "object_type": "dashboard"})
+
+        return DashboardSerializer(fork_dashboard, with_widgets=True, user=self.current_user).serialize()

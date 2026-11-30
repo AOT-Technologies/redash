@@ -16,12 +16,16 @@ ACCESS_TYPES = (ACCESS_TYPE_VIEW, ACCESS_TYPE_MODIFY, ACCESS_TYPE_DELETE)
 
 def has_access(obj, user, need_view_only):
     if hasattr(obj, "api_key") and user.is_api_user():
-        return has_access_to_object(obj, user.id, need_view_only)
+        return has_access_to_object(obj, user, need_view_only)
     else:
         return has_access_to_groups(obj, user, need_view_only)
 
 
-def has_access_to_object(obj, api_key, need_view_only):
+def has_access_to_object(obj, user, need_view_only):
+    if getattr(user, "is_dynamic_token", False):
+        return has_dynamic_token_access(obj, user)
+
+    api_key = user.id
     if obj.api_key == api_key:
         return need_view_only
     elif hasattr(obj, "dashboard_api_keys"):
@@ -29,6 +33,19 @@ def has_access_to_object(obj, api_key, need_view_only):
         return api_key in obj.dashboard_api_keys and need_view_only
     else:
         return False
+
+
+def has_dynamic_token_access(obj, user):
+    # A dynamic dashboard token may run the queries on its own dashboard, including ones with
+    # text parameters, but only within the organization the token was issued for.
+    dashboard = user.object
+    if dashboard is None or not hasattr(obj, "is_on_dashboard"):
+        return False
+
+    if obj.org_id != user.org_id or obj.is_archived:
+        return False
+
+    return obj.is_on_dashboard(dashboard.id)
 
 
 def has_access_to_groups(obj, user, need_view_only):
@@ -54,7 +71,7 @@ def require_access(obj, user, need_view_only):
         abort(403)
 
 
-class require_permissions(object):
+class require_permissions:
     def __init__(self, permissions, allow_one=False):
         self.permissions = permissions
         self.allow_one = allow_one
@@ -92,9 +109,7 @@ def require_super_admin(fn):
 
 
 def has_permission_or_owner(permission, object_owner_id):
-    return int(object_owner_id) == current_user.id or current_user.has_permission(
-        permission
-    )
+    return int(object_owner_id) == current_user.id or current_user.has_permission(permission)
 
 
 def is_admin_or_owner(object_owner_id):

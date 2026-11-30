@@ -1,18 +1,20 @@
 import signal
+import sys
 import time
-import redis
+from collections import deque
 
+import redis
 from rq import get_current_job
+from rq.exceptions import NoSuchJobError
 from rq.job import JobStatus
 from rq.timeouts import JobTimeoutException
-from rq.exceptions import NoSuchJobError
 
 from redash import models, redis_connection, settings
 from redash.query_runner import InterruptException
-from redash.tasks.worker import Queue, Job
 from redash.tasks.alerts import check_alerts_for_query
 from redash.tasks.failure_report import track_failure
-from redash.utils import gen_query_hash, json_dumps, utcnow
+from redash.tasks.worker import Job, Queue
+from redash.utils import gen_query_hash, utcnow
 from redash.worker import get_job_logger
 
 logger = get_job_logger(__name__)
@@ -27,9 +29,7 @@ def _unlock(query_hash, data_source_id):
     redis_connection.delete(_job_lock_id(query_hash, data_source_id))
 
 
-def enqueue_query(
-    query, data_source, user_id, is_api_key=False, scheduled_query=None, metadata={}
-):
+def enqueue_query(query, data_source, user_id, is_api_key=False, scheduled_query=None, metadata={}):
     query_hash = gen_query_hash(query)
     logger.info("Inserting job for %s with metadata=%s", query_hash, metadata)
     try_count = 0
@@ -57,7 +57,7 @@ def enqueue_query(
                     if job_complete:
                         message = "job found is complete (%s)" % status
                     elif job_cancelled:
-                        message = "job found has ben cancelled"
+                        message = "job found has been cancelled"
                 except NoSuchJobError:
                     message = "job found has expired"
                     job_exists = False
@@ -79,9 +79,7 @@ def enqueue_query(
                     queue_name = data_source.queue_name
                     scheduled_query_id = None
 
-                time_limit = settings.dynamic_settings.query_time_limit(
-                    scheduled_query, user_id, data_source.org_id
-                )
+                time_limit = settings.dynamic_settings.query_time_limit(scheduled_query, user_id, data_source.org_id)
                 metadata["Queue"] = queue_name
 
                 queue = Queue(queue_name)
@@ -103,9 +101,7 @@ def enqueue_query(
                 if not scheduled_query:
                     enqueue_kwargs["result_ttl"] = settings.JOB_EXPIRY_TIME
 
-                job = queue.enqueue(
-                    execute_query, query, data_source.id, metadata, **enqueue_kwargs
-                )
+                job = queue.enqueue(execute_query, query, data_source.id, metadata, **enqueue_kwargs)
 
                 logger.info("[%s] Created new job: %s", query_hash, job.id)
                 pipe.set(
@@ -118,6 +114,8 @@ def enqueue_query(
 
         except redis.WatchError:
             continue
+        finally:
+            pipe.reset()
 
     if not job:
         logger.error("[Manager][%s] Failed adding job for query.", query_hash)
@@ -142,17 +140,39 @@ def _resolve_user(user_id, is_api_key, query_id):
             else:
                 q = models.Query.by_api_key(api_key)
 
-            return models.ApiUser(api_key, q.org, q.groups)
+            return models.ApiUser(api_key, q.org, q.groups, name="ApiKey: Query {}".format(q.id))
         else:
             return models.User.get_by_id(user_id)
     else:
         return None
 
 
-class QueryExecutor(object):
-    def __init__(
-        self, query, data_source_id, user_id, is_api_key, metadata, is_scheduled_query
-    ):
+def _get_size_iterative(dict_obj):
+    """Iteratively finds size of objects in bytes"""
+    seen = set()
+    size = 0
+    objects = deque([dict_obj])
+
+    while objects:
+        current = objects.popleft()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        size += sys.getsizeof(current)
+
+        if isinstance(current, dict):
+            objects.extend(current.keys())
+            objects.extend(current.values())
+        elif hasattr(current, "__dict__"):
+            objects.append(current.__dict__)
+        elif hasattr(current, "__iter__") and not isinstance(current, (str, bytes, bytearray)):
+            objects.extend(current)
+
+    return size
+
+
+class QueryExecutor:
+    def __init__(self, query, data_source_id, user_id, is_api_key, metadata, is_scheduled_query):
         self.job = get_current_job()
         self.query = query
         self.data_source_id = data_source_id
@@ -164,7 +184,7 @@ class QueryExecutor(object):
             models.Query.query.get(self.query_id)
             if self.query_id and self.query_id != "adhoc"
             else None
-        )
+        )  # fmt: skip
 
         # Close DB connection to prevent holding a connection for a long time while the query is executing.
         models.db.session.close()
@@ -201,7 +221,7 @@ class QueryExecutor(object):
             "job=execute_query query_hash=%s ds_id=%d data_length=%s error=[%s]",
             self.query_hash,
             self.data_source_id,
-            data and len(data),
+            data and _get_size_iterative(data),
             error,
         )
 
@@ -235,7 +255,7 @@ class QueryExecutor(object):
             models.db.session.commit()  # make sure that alert sees the latest query result
             self._log_progress("checking_alerts")
             for query_id in updated_query_ids:
-                check_alerts_for_query.delay(query_id)
+                check_alerts_for_query.delay(query_id, self.metadata)
             self._log_progress("finished")
 
             result = query_result.id
@@ -243,6 +263,10 @@ class QueryExecutor(object):
             return result
 
     def _annotate_query(self, query_runner):
+        # Fill in missing identity for older jobs; keep metadata supplied by newer producers.
+        # ApiUser.id contains the secret key; get_actual_user() returns its safe label.
+        if "user_id" not in self.metadata and self.user is not None:
+            self.metadata["user_id"] = self.user.get_actual_user() if self.user.is_api_user() else self.user.id
         self.metadata["Job ID"] = self.job.id
         self.metadata["Query Hash"] = self.query_hash
         self.metadata["Scheduled"] = self.is_scheduled_query
@@ -252,7 +276,7 @@ class QueryExecutor(object):
     def _log_progress(self, state):
         logger.info(
             "job=execute_query state=%s query_hash=%s type=%s ds_id=%d "
-            "job_id=%s queue=%s query_id=%s username=%s",
+            "job_id=%s queue=%s query_id=%s user_id=%s",  # fmt: skip
             state,
             self.query_hash,
             self.data_source.type,
@@ -260,7 +284,7 @@ class QueryExecutor(object):
             self.job.id,
             self.metadata.get("Queue", "unknown"),
             self.metadata.get("query_id", "unknown"),
-            self.metadata.get("Username", "unknown"),
+            self.metadata.get("user_id", "unknown"),
         )
 
     def _load_data_source(self):

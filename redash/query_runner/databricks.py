@@ -1,22 +1,21 @@
 import datetime
 import logging
 import os
-import sqlparse
+
+from redash import __version__, statsd_client
 from redash.query_runner import (
-    NotSupported,
-    register,
-    BaseSQLQueryRunner,
-    TYPE_STRING,
     TYPE_BOOLEAN,
     TYPE_DATE,
     TYPE_DATETIME,
-    TYPE_INTEGER,
     TYPE_FLOAT,
+    TYPE_INTEGER,
+    TYPE_STRING,
+    BaseSQLQueryRunner,
+    NotSupported,
+    register,
+    split_sql_statements,
 )
 from redash.settings import cast_int_or_default
-from redash.utils import json_dumps, json_loads
-from redash.query_runner import split_sql_statements
-from redash import __version__, settings, statsd_client
 
 try:
     import pyodbc
@@ -38,13 +37,17 @@ ROW_LIMIT = cast_int_or_default(os.environ.get("DATABRICKS_ROW_LIMIT"), 20000)
 
 logger = logging.getLogger(__name__)
 
+
 def _build_odbc_connection_string(**kwargs):
     return ";".join([f"{k}={v}" for k, v in kwargs.items()])
 
 
 class Databricks(BaseSQLQueryRunner):
     noop_query = "SELECT 1"
-    should_annotate_query = False
+
+    def __init__(self, configuration):
+        super().__init__(configuration)
+        self.should_annotate_query = configuration.get("useQueryAnnotation", False)
 
     @classmethod
     def type(cls):
@@ -63,11 +66,23 @@ class Databricks(BaseSQLQueryRunner):
                 "http_path": {"type": "string", "title": "HTTP Path"},
                 # We're using `http_password` here for legacy reasons
                 "http_password": {"type": "string", "title": "Access Token"},
+                "useQueryAnnotation": {
+                    "type": "boolean",
+                    "title": "Use Query Annotation",
+                    "default": False,
+                },
             },
-            "order": ["host", "http_path", "http_password"],
+            "order": ["host", "http_path", "http_password", "useQueryAnnotation"],
             "secret": ["http_password"],
             "required": ["host", "http_path", "http_password"],
         }
+
+    def annotate_query(self, query, metadata):
+        # Remove "Job ID" before annotating the query so repeated runs of the
+        # same query produce identical statements and can hit the Databricks
+        # SQL result cache.
+        metadata = {k: v for k, v in metadata.items() if k != "Job ID"}
+        return super().annotate_query(query, metadata)
 
     def _get_cursor(self):
         user_agent = "Redash/{} (Databricks)".format(__version__.split("-")[0])
@@ -104,37 +119,23 @@ class Databricks(BaseSQLQueryRunner):
 
             if cursor.description is not None:
                 result_set = cursor.fetchmany(ROW_LIMIT)
-                columns = self.fetch_columns(
-                    [
-                        (i[0], TYPES_MAP.get(i[1], TYPE_STRING))
-                        for i in cursor.description
-                    ]
-                )
+                columns = self.fetch_columns([(i[0], TYPES_MAP.get(i[1], TYPE_STRING)) for i in cursor.description])
 
-                rows = [
-                    dict(zip((column["name"] for column in columns), row))
-                    for row in result_set
-                ]
+                rows = [dict(zip((column["name"] for column in columns), row)) for row in result_set]
 
                 data = {"columns": columns, "rows": rows}
 
-                if (
-                    len(result_set) >= ROW_LIMIT
-                    and cursor.fetchone() is not None
-                ):
+                if len(result_set) >= ROW_LIMIT and cursor.fetchone() is not None:
                     logger.warning("Truncated result set.")
                     statsd_client.incr("redash.query_runner.databricks.truncated")
                     data["truncated"] = True
-                json_data = json_dumps(data)
                 error = None
             else:
                 error = None
-                json_data = json_dumps(
-                    {
-                        "columns": [{"name": "result", "type": TYPE_STRING}],
-                        "rows": [{"result": "No data was returned."}],
-                    }
-                )
+                data = {
+                    "columns": [{"name": "result", "type": TYPE_STRING}],
+                    "rows": [{"result": "No data was returned."}],
+                }
 
             cursor.close()
         except pyodbc.Error as e:
@@ -142,9 +143,9 @@ class Databricks(BaseSQLQueryRunner):
                 error = str(e.args[1])
             else:
                 error = str(e)
-            json_data = None
+            data = None
 
-        return json_data, error
+        return data, error
 
     def get_schema(self):
         raise NotSupported()
@@ -154,9 +155,7 @@ class Databricks(BaseSQLQueryRunner):
         results, error = self.run_query(query, None)
 
         if error is not None:
-            raise Exception("Failed getting schema.")
-
-        results = json_loads(results)
+            self._handle_run_query_error(error)
 
         first_column_name = results["columns"][0]["name"]
         return [row[first_column_name] for row in results["rows"]]

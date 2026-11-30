@@ -1,20 +1,37 @@
 import logging
-from flask import flash, redirect, url_for, Blueprint, request
-from redash import settings
-from redash.authentication import create_and_login_user, logout_and_redirect_to_index
-from redash.authentication.org_resolving import current_org
-from redash.handlers.base import org_scoped_rule
-from redash.utils import mustache_render
+
+from flask import Blueprint, flash, redirect, request, url_for
 from saml2 import BINDING_HTTP_POST, BINDING_HTTP_REDIRECT, entity
 from saml2.client import Saml2Client
 from saml2.config import Config as Saml2Config
 from saml2.saml import NAMEID_FORMAT_TRANSIENT
 from saml2.sigver import get_xmlsec_binary
 
+from redash import settings
+from redash.authentication import (
+    create_and_login_user,
+    logout_and_redirect_to_index,
+)
+from redash.authentication.org_resolving import current_org
+from redash.handlers.base import org_scoped_rule
+from redash.utils import mustache_render
 
 logger = logging.getLogger("saml_auth")
 blueprint = Blueprint("saml_auth", __name__)
 inline_metadata_template = """<?xml version="1.0" encoding="UTF-8"?><md:EntityDescriptor entityID="{{entity_id}}" xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata"><md:IDPSSODescriptor WantAuthnRequestsSigned="false" protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol"><md:KeyDescriptor use="signing"><ds:KeyInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:X509Data><ds:X509Certificate>{{x509_cert}}</ds:X509Certificate></ds:X509Data></ds:KeyInfo></md:KeyDescriptor><md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="{{sso_url}}"/><md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="{{sso_url}}"/></md:IDPSSODescriptor></md:EntityDescriptor>"""
+
+# pysaml2 keys attributes by their SAML Name, not FriendlyName. Keycloak's X500 mappers send
+# the LDAP OIDs, which arrive as-is with the Basic name format or as givenName/sn with URI.
+FIRST_NAME_ATTRIBUTES = ("FirstName", "givenName", "urn:oid:2.5.4.42")
+LAST_NAME_ATTRIBUTES = ("LastName", "sn", "urn:oid:2.5.4.4")
+
+
+def get_attribute_value(ava, attribute_names):
+    for attribute_name in attribute_names:
+        values = ava.get(attribute_name)
+        if values:
+            return values[0]
+    return None
 
 
 def get_saml_client(org):
@@ -86,11 +103,12 @@ def get_saml_client(org):
 
         saml_settings["metadata"] = {"inline": [metadata_inline]}
 
-    if acs_url is not None and acs_url != "":
-        saml_settings["entityid"] = acs_url
+    if entity_id is not None and entity_id != "":
+        saml_settings["entityid"] = entity_id
 
     if sp_settings:
         import json
+
         saml_settings["service"]["sp"].update(json.loads(sp_settings))
 
     sp_config = Saml2Config()
@@ -120,10 +138,9 @@ def idp_initiated(org_slug=None):
     authn_response.get_identity()
     user_info = authn_response.get_subject()
     email = user_info.text
-    name = "%s %s" % (
-        authn_response.ava["FirstName"][0],
-        authn_response.ava["LastName"][0],
-    )
+    first_name = get_attribute_value(authn_response.ava, FIRST_NAME_ATTRIBUTES)
+    last_name = get_attribute_value(authn_response.ava, LAST_NAME_ATTRIBUTES)
+    name = " ".join(part for part in (first_name, last_name) if part) or email
 
     # This is what as known as "Just In Time (JIT) provisioning".
     # What that means is that, if a user in a SAML assertion
